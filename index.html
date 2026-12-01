@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TalkRandom - Random Video Chat</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <header>
+        <h1>TalkRandom 🎥</h1>
+        <span id="status">Klik "Mulai" untuk mencari teman ngobrol</span>
+    </header>
+
+    <main class="container">
+        <!-- Area Video -->
+        <div class="video-section">
+            <div class="video-box">
+                <video id="remoteVideo" autoplay playsinline></video>
+                <span class="label">Orang Asing</span>
+            </div>
+            <div class="video-box">
+                <video id="localVideo" autoplay playsinline muted></video>
+                <span class="label">Kamu</span>
+            </div>
+        </div>
+
+        <!-- Area Chat -->
+        <div class="chat-section">
+            <div id="chatBox" class="chat-messages"></div>
+
+            <div class="controls">
+                <button id="nextBtn" type="button" class="btn-primary">Mulai</button>
+                <button id="toggleCamBtn" type="button" class="btn-control">Matikan Kamera</button>
+                <button id="toggleMicBtn" type="button" class="btn-control">Mute Mic</button>
+                <input type="text" id="msgInput" placeholder="Ketik pesan..." autocomplete="off" disabled>
+                <button id="sendBtn" type="button" class="btn-secondary" disabled>Kirim</button>
+            </div>
+        </div>
+    </main>
+
+    <!-- Library Socket.io -->
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="script.js"></script>
+</body>
+</html>
