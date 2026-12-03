@@ -12,13 +12,15 @@ const statusText = document.getElementById('status');
 const toggleCamBtn = document.getElementById('toggleCamBtn');
 const toggleMicBtn = document.getElementById('toggleMicBtn');
 
-let localStream;
-let peerConnection;
+let localStream = null;
+let mediaReadyPromise = null;
+let peerConnection = null;
 let iceCandidateQueue = [];
-let typingTimeout;
+let typingTimeout = null;
 let typingIndicatorEl = null;
+let isSearching = false;
 
-// Konfigurasi STUN & TURN untuk koneksi lintas jaringan publik
+// Ganti URL/username/credential TURN dengan kredensial aktif dari akun TURN Anda bila perlu
 const rtcConfig = {
     iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
@@ -36,30 +38,69 @@ const rtcConfig = {
     ]
 };
 
-// 1. Minta izin akses kamera & mikrofon saat halaman dibuka
+// 1. Minta izin akses kamera & mikrofon (aman dipanggil berulang jika belum siap)
 async function initMedia() {
-    try {
-        localStream = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: 1280 }, height: { ideal: 720 } },
-            audio: true
-        });
-        localVideo.srcObject = localStream;
-        statusText.textContent = 'Kamera & mic siap. Klik "Mulai" untuk mencari teman.';
-    } catch (err) {
-        statusText.textContent = 'Akses kamera/mikrofon ditolak atau tidak tersedia.';
-        addSystemMessage('Gagal mengakses kamera/mikrofon. Pastikan izin browser sudah aktif dan situs memakai HTTPS.');
-        console.error(err);
+    if (localStream) {
+        const hasLiveTrack = localStream.getTracks().some((t) => t.readyState === 'live');
+        if (hasLiveTrack) return localStream;
     }
+
+    if (mediaReadyPromise) {
+        return mediaReadyPromise;
+    }
+
+    mediaReadyPromise = (async () => {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: {
+                    facingMode: 'user',
+                    width: { ideal: 640 },
+                    height: { ideal: 480 }
+                },
+                audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true
+                }
+            });
+
+            localStream = stream;
+            if (localVideo) {
+                localVideo.srcObject = localStream;
+                localVideo.muted = true;
+                await localVideo.play().catch(() => {});
+            }
+            statusText.textContent = 'Kamera & mic siap. Klik "Mulai" untuk mencari teman.';
+            return localStream;
+        } catch (err) {
+            localStream = null;
+            statusText.textContent = 'Akses kamera/mikrofon ditolak atau tidak tersedia.';
+            addSystemMessage('Gagal mengakses kamera/mikrofon. Pastikan izin browser aktif dan situs memakai HTTPS.');
+            console.error(err);
+            return null;
+        } finally {
+            mediaReadyPromise = null;
+        }
+    })();
+
+    return mediaReadyPromise;
 }
+
 initMedia();
 
 // 2. Tombol Mulai / Next
-nextBtn.addEventListener('click', () => {
-    if (!localStream) {
-        initMedia();
-    }
+nextBtn.addEventListener('click', async () => {
+    nextBtn.disabled = true;
     resetChat();
+
+    const stream = await initMedia();
+    if (!stream) {
+        nextBtn.disabled = false;
+        return;
+    }
+
+    isSearching = true;
     nextBtn.textContent = 'Next';
+    nextBtn.disabled = false;
     socket.emit('find-partner');
 });
 
@@ -92,6 +133,14 @@ socket.on('waiting', () => {
 
 socket.on('partner-found', async ({ initiator }) => {
     resetChat();
+    isSearching = false;
+
+    const stream = await initMedia();
+    if (!stream) {
+        addSystemMessage('Kamera/mikrofon belum aktif sehingga panggilan video tidak bisa dimulai.');
+        return;
+    }
+
     statusText.textContent = 'Terhubung dengan orang asing!';
     chatBox.innerHTML = '';
     addSystemMessage('Kamu terhubung dengan orang asing. Sapa dia!');
@@ -99,7 +148,7 @@ socket.on('partner-found', async ({ initiator }) => {
 
     createPeerConnection();
 
-    if (initiator) {
+    if (initiator && peerConnection) {
         try {
             const offer = await peerConnection.createOffer();
             await peerConnection.setLocalDescription(offer);
@@ -111,7 +160,16 @@ socket.on('partner-found', async ({ initiator }) => {
 });
 
 socket.on('webrtc-signal', async (data) => {
-    if (!peerConnection) createPeerConnection();
+    if (!data) return;
+
+    // Pastikan kamera/mikrofon siap sebelum memproses offer/answer
+    if ((data.type === 'offer' || data.type === 'answer') && !localStream) {
+        await initMedia();
+    }
+
+    if (!peerConnection) {
+        createPeerConnection();
+    }
 
     try {
         if (data.type === 'offer') {
@@ -138,7 +196,6 @@ socket.on('webrtc-signal', async (data) => {
 
 socket.on('partner-disconnected', () => {
     statusText.textContent = 'Orang asing telah terputus.';
-    removeTypingIndicator();
     addSystemMessage('Orang asing meninggalkan obrolan. Klik "Next" untuk mencari lagi.');
     resetChat();
 });
@@ -153,7 +210,7 @@ socket.on('partner-typing', (isTyping) => {
 
 // Proses antrean ICE Candidate setelah remoteDescription siap
 async function flushIceCandidateQueue() {
-    while (iceCandidateQueue.length > 0) {
+    while (iceCandidateQueue.length > 0 && peerConnection) {
         const candidate = iceCandidateQueue.shift();
         try {
             await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
@@ -165,6 +222,11 @@ async function flushIceCandidateQueue() {
 
 // 5. Logika WebRTC PeerConnection
 function createPeerConnection() {
+    if (peerConnection) {
+        peerConnection.close();
+        peerConnection = null;
+    }
+
     peerConnection = new RTCPeerConnection(rtcConfig);
     iceCandidateQueue = [];
 
@@ -174,9 +236,24 @@ function createPeerConnection() {
         });
     }
 
-    peerConnection.ontrack = (event) => {
-        if (event.streams && event.streams[0]) {
-            remoteVideo.srcObject = event.streams[0];
+    peerConnection.ontrack = async (event) => {
+        const stream = event.streams && event.streams[0]
+            ? event.streams[0]
+            : (() => {
+                const ms = remoteVideo.srcObject instanceof MediaStream ? remoteVideo.srcObject : new MediaStream();
+                ms.addTrack(event.track);
+                return ms;
+            })();
+
+        if (remoteVideo.srcObject !== stream) {
+            remoteVideo.srcObject = stream;
+        }
+
+        remoteVideo.muted = false;
+        try {
+            await remoteVideo.play();
+        } catch (err) {
+            console.warn('Autoplay remoteVideo tertahan, menunggu interaksi pengguna:', err);
         }
     };
 
@@ -187,6 +264,7 @@ function createPeerConnection() {
     };
 
     peerConnection.onconnectionstatechange = () => {
+        if (!peerConnection) return;
         const state = peerConnection.connectionState;
         if (state === 'connected') {
             statusText.textContent = 'Video & audio terhubung!';
@@ -271,10 +349,11 @@ function enableChat(enabled) {
 function resetChat() {
     enableChat(false);
     removeTypingIndicator();
+    clearTimeout(typingTimeout);
     iceCandidateQueue = [];
 
-    if (remoteVideo.srcObject) {
-        remoteVideo.srcObject.getTracks().forEach((track) => track.stop());
+    if (remoteVideo) {
+        remoteVideo.pause();
         remoteVideo.srcObject = null;
     }
 
